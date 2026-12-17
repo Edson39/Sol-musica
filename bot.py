@@ -12,6 +12,7 @@ Comandos:
   !pular                 pula a musica atual
   !parar                 para tudo e sai da call
   !fila                  mostra a fila
+  !teste                 toca um tom de teste (5s) pra conferir o som
   !ajuda                 lista os comandos
 
 O token vem SOMENTE da variavel de ambiente DISCORD_TOKEN.
@@ -21,6 +22,8 @@ Nunca cole o token neste arquivo.
 import asyncio
 import os
 import re
+import threading
+from urllib.parse import urlparse
 from collections import deque
 
 import discord
@@ -35,7 +38,7 @@ intents.message_content = True  # ligar "Message Content Intent" no portal
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 YTDL_BASE_OPTS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
@@ -131,6 +134,9 @@ def _track_from_info(info, source):
         "page_url": info.get("webpage_url") or "",
         "duration": info.get("duration"),
         "source": source,
+        "ext": info.get("ext"),
+        "acodec": info.get("acodec"),
+        "abr": info.get("abr"),
     }
 
 
@@ -198,6 +204,47 @@ async def search_track(query):
     return None
 
 
+def _ffmpeg_stderr_pipe(tag):
+    """Pipe pro stderr do ffmpeg: cada linha vai pro log da hospedagem."""
+    read_fd, write_fd = os.pipe()
+
+    def _reader():
+        with os.fdopen(read_fd, "r", errors="replace") as stream:
+            for line in stream:
+                line = line.strip()
+                if line:
+                    print(f"[ffmpeg:{tag}] {line}", flush=True)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    return os.fdopen(write_fd, "wb")
+
+
+def make_audio_source(track):
+    """Monta a fonte de audio com volume 1.0 e log do ffmpeg."""
+    if track.get("test_tone"):
+        print("[audio] tocando tom de teste (sine 440Hz, 5s)", flush=True)
+        raw = discord.FFmpegPCMAudio(
+            "sine=frequency=440:duration=5",
+            before_options="-f lavfi",
+            options="-vn",
+            stderr=_ffmpeg_stderr_pipe("teste"),
+        )
+    else:
+        host = urlparse(track["stream_url"]).hostname or "?"
+        print(
+            f"[audio] fonte={track.get('source')} host={host} "
+            f"ext={track.get('ext')} codec={track.get('acodec')} "
+            f"abr={track.get('abr')} titulo={track['title']!r}",
+            flush=True,
+        )
+        raw = discord.FFmpegPCMAudio(
+            track["stream_url"],
+            **FFMPEG_OPTS,
+            stderr=_ffmpeg_stderr_pipe(track.get("source") or "stream"),
+        )
+    return discord.PCMVolumeTransformer(raw, volume=1.0)
+
+
 async def play_next(ctx):
     """Toca a proxima da fila; se acabou, sai da call."""
     player = get_player(ctx.guild.id)
@@ -219,8 +266,7 @@ async def play_next(ctx):
             print(f"Erro ao tocar: {error}")
         asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
 
-    source = discord.FFmpegPCMAudio(track["stream_url"], **FFMPEG_OPTS)
-    voice.play(source, after=after)
+    voice.play(make_audio_source(track), after=after)
     await ctx.send(
         f"▶️ Tocando agora: **{track['title']}** "
         f"({format_duration(track['duration'])}) — pedido por {track['requester']}"
@@ -349,6 +395,39 @@ async def fila(ctx):
     await ctx.send("🎶 **Fila**\n" + "\n".join(lines[:15]))
 
 
+@bot.command(name="teste", aliases=["test", "tom"])
+async def teste(ctx):
+    """Tom de teste local: se ouvir o apito, voz ok e o problema e a fonte."""
+    if ctx.author.voice is None or ctx.author.voice.channel is None:
+        await ctx.send("Entra numa call de voz primeiro, depois manda `!teste`. 🎧")
+        return
+    channel = ctx.author.voice.channel
+    voice = ctx.guild.voice_client
+    try:
+        if voice is None:
+            voice = await channel.connect()
+        elif voice.channel != channel:
+            await voice.move_to(channel)
+    except discord.ClientException:
+        await ctx.send("Nao consegui entrar na call. Confere minhas permissoes de voz.")
+        return
+    track = {
+        "title": "Tom de teste (apito de 5 segundos)",
+        "stream_url": None,
+        "duration": 5,
+        "source": "teste",
+        "test_tone": True,
+        "requester": ctx.author.display_name,
+    }
+    player = get_player(ctx.guild.id)
+    player.queue.appendleft(track)
+    if voice.is_playing() or voice.is_paused():
+        await ctx.send("🔊 Tom de teste na fila, toca ja ja. Se ouvir o apito, o som da call ta ok!")
+    else:
+        await ctx.send("🔊 Tocando tom de teste... se ouvir o apito, o som da call ta ok!")
+        await play_next(ctx)
+
+
 @bot.command(name="ajuda", aliases=["help", "comandos"])
 async def ajuda(ctx):
     await ctx.send(
@@ -357,6 +436,7 @@ async def ajuda(ctx):
         "`!pular` — pula a musica atual\n"
         "`!parar` — para tudo e sai da call\n"
         "`!fila` — mostra a fila\n"
+        "`!teste` — apito de teste pra conferir o som\n"
         "Quando a fila acaba, eu saio da call sozinha."
     )
 
